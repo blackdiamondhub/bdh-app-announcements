@@ -21,15 +21,20 @@ def _admin_only(view):
 
 
 def _speakers():
+    """``(pairs, names, error)``: the speakers to pick from, by native id, and
+    ``{id: label}`` under both their native and Home Assistant ids."""
     from bdh_sdk import speakers as sp
 
     try:
-        return list(sp.list_speakers()), ""
-    except Exception as exc:  # HA down or not configured
+        listed = list(sp.list_speakers())
+    except Exception as exc:  # hub unreachable or no speakers configured
         log.warning("couldn't list speakers: %s", exc)
         if buttons.NOT_SET_UP in str(exc):
-            return [], "Home Assistant isn't set up on this hub (Settings › Home Assistant)."
-        return [], "Couldn't reach Home Assistant to list speakers."
+            return [], {}, "Home Assistant isn't set up on this hub (Settings › Home Assistant)."
+        return [], {}, "Couldn't reach the hub to list speakers."
+    ids = buttons.native(i for i, _label in listed)
+    pairs = list(zip(ids, (label for _i, label in listed))) if len(ids) == len(listed) else listed
+    return pairs, {**dict(listed), **dict(pairs)}, ""
 
 
 def _fields(post):
@@ -92,8 +97,7 @@ def buttons_page(request):
         open_id = request.session.pop(OPEN, None)
         note = request.session.pop(NOTE, None)
 
-    speakers, speakers_error = _speakers()
-    names = dict(speakers)
+    speakers, names, speakers_error = _speakers()
     rows = []
     for b in buttons.load():
         chosen = b.get("speakers") or []
@@ -118,4 +122,5 @@ def buttons_page(request):
         "chime": buttons.chime(),
         "can_add": len(rows) < buttons.MAX_BUTTONS,
         "all_count": len(buttons.all_speakers()),
+        "max_message": buttons.MAX_MESSAGE,
     })

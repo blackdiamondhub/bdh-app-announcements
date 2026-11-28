@@ -8,6 +8,7 @@ from django.urls import reverse
 
 from announcements import buttons, homepage
 from bdh_sdk.speakers import AnnounceError
+from bdh_sdk.storage import app_state
 
 SPEAKERS = [("media_player.kitchen", "Kitchen (Sonos)"), ("media_player.echo_up", "Upstairs (Alexa)")]
 ENV = {"BDH_ANNOUNCEMENTS_SPEAKERS": "media_player.kitchen,media_player.echo_up",
@@ -42,6 +43,12 @@ class ButtonStoreTests(TestCase):
             buttons.clean("x", "car", "hi", "pick", [])
         self.assertEqual(buttons.clean("x", "<script>", "hi", "all", [])["icon"], buttons.DEFAULT_ICON)
 
+    def test_message_is_capped_at_the_sdk_limit(self):
+        self.assertEqual(buttons.MAX_MESSAGE, 200)
+        self.assertEqual(len(buttons.clean("x", "car", "a" * 200, "all", [])["message"]), 200)
+        with self.assertRaisesRegex(ValueError, "200 characters"):
+            buttons.clean("x", "car", "a" * 201, "all", [])
+
     def test_button_limit(self):
         for n in range(buttons.MAX_BUTTONS):
             buttons.add(_fields(f"B{n}"))
@@ -70,7 +77,7 @@ class ShortcutTests(TestCase):
         a = buttons.add(_fields())
         self.assertEqual(homepage.run_shortcut(a["id"]), "Announced on 2 speakers")
         announce.assert_called_once_with("Dinner's ready!", ["media_player.kitchen", "media_player.echo_up"],
-                                         volume=35, chime="kalimba", voice=buttons.VOICE)
+                                         volume=35, chime="kalimba", voice=None)
 
     @patch("bdh_sdk.speakers.announce", return_value=["media_player.echo_up"])
     def test_run_reports_failures_and_uses_own_speakers(self, announce):
@@ -213,7 +220,7 @@ class ButtonsPageTests(TestCase):
         self.client.force_login(self.admin)
         buttons.add(_fields(mode="pick", picked=["media_player.kitchen"]))
         r = self.client.get(self.url)
-        self.assertContains(r, "Couldn&#x27;t reach Home Assistant")
+        self.assertContains(r, "Couldn&#x27;t reach the hub to list speakers")
         self.assertNotContains(r, "Not on homepage")  # an outage isn't the button's fault
 
     def test_page_explains_a_hub_without_home_assistant(self, ls):
@@ -229,3 +236,93 @@ class ButtonsPageTests(TestCase):
         buttons.add(_fields("Kitchen", mode="pick", picked=["media_player.kitchen"]))
         r = self.client.get(self.url)
         self.assertContains(r, "Not on homepage: no speakers found", count=1)
+
+
+ROWS = [
+    {"id": "sonos:RINCON_K", "legacy_id": "media_player.kitchen", "name": "Kitchen", "kind": "sonos",
+     "caps": {"audio": True, "duck": True, "text": False, "volume": True}, "online": True},
+    {"id": "sonos:RINCON_D", "legacy_id": None, "name": "Deck", "kind": "sonos",
+     "caps": {"audio": True, "duck": True, "text": False, "volume": True}, "online": True},
+]
+
+
+class NativeIdTests(TestCase):
+    """Saved Home Assistant speaker ids become the hub's native ids, through the broker."""
+
+    def setUp(self):
+        from bdh_sdk import rpc
+        from bdh_sdk import speakers as sp
+        from bdh_sdk.testing import FakeBroker
+
+        from announcements.plugin import spec
+
+        buttons.forget_speakers()
+        self.addCleanup(buttons.forget_speakers)
+        self.broker = FakeBroker.for_plugin(spec)
+        self.broker.start()
+        self.addCleanup(self.broker.stop)
+        self.broker.speakers = [dict(r) for r in ROWS]
+        # Only the speakers go through the broker, the way an app in its own
+        # container reaches them; the app's state stays in the test database.
+        self.addCleanup(sp.set_backend, sp._backend)
+        sp.set_backend(rpc.SpeakersBackend(rpc.Client(self.broker.url, self.broker.token)))
+
+    def saved(self, *buttons_):
+        buttons.save([
+            {"id": f"b{n}", "title": "Dinner", "icon": "bell", "message": "Dinner!", "speakers": sp}
+            for n, sp in enumerate(buttons_)])
+
+    def stored(self):
+        return [b["speakers"] for b in app_state("announcements").get("buttons")]
+
+    def devices_calls(self):
+        return len(self.broker.ops("speakers.devices"))
+
+    def test_legacy_ids_are_converted_and_saved_once(self):
+        self.saved(["media_player.kitchen", "sonos:RINCON_D", "media_player.gone"], None,
+                   ["media_player.kitchen", "sonos:RINCON_K"])
+        self.assertEqual([b["speakers"] for b in buttons.load()],
+                         [["sonos:RINCON_K", "sonos:RINCON_D", "media_player.gone"], None, ["sonos:RINCON_K"]])
+        self.assertEqual(self.stored(),
+                         [["sonos:RINCON_K", "sonos:RINCON_D", "media_player.gone"], None, ["sonos:RINCON_K"]])
+        calls = self.devices_calls()
+        buttons.load()
+        self.assertEqual(self.devices_calls(), calls)
+
+    def test_rpc_failure_leaves_the_buttons_and_retries_later(self):
+        from bdh_sdk.testing import FakeBroker
+
+        def down(payload):
+            raise FakeBroker.Error("unavailable", "hub busy", 503)
+
+        self.saved(["media_player.kitchen"])
+        self.broker.on("speakers.devices", down)
+        self.assertEqual(buttons.load()[0]["speakers"], ["media_player.kitchen"])
+        self.assertEqual(self.stored(), [["media_player.kitchen"]])
+        calls = self.devices_calls()
+        buttons.load()  # not asked again straight away
+        self.assertEqual(self.devices_calls(), calls)
+        self.broker.on("speakers.devices", lambda p: [dict(r) for r in ROWS])
+        with patch("announcements.buttons.time.monotonic", return_value=time.monotonic() + 3600):
+            self.assertEqual(buttons.load()[0]["speakers"], ["sonos:RINCON_K"])
+        self.assertEqual(self.stored(), [["sonos:RINCON_K"]])
+
+    def test_native_ids_are_offered_shown_and_played(self):
+        b = buttons.add(buttons.clean("Deck", "bell", "Come in!", "pick", ["sonos:RINCON_D", "sonos:RINCON_K"]))
+        self.assertEqual([s.id for s in homepage.shortcuts()], [b["id"]])
+        self.assertEqual(homepage.run_shortcut(b["id"]), "Announced on 2 speakers")
+        sent = self.broker.ops("speakers.announce")[-1]
+        self.assertEqual(sent["speakers"], ["sonos:RINCON_D", "sonos:RINCON_K"])
+        self.assertIsNone(sent["voice"])
+
+        admin = get_user_model().objects.create_user("owner", password="x", is_staff=True)
+        self.client.force_login(admin)
+        r = self.client.get(reverse("announcements_buttons"))
+        self.assertContains(r, 'value="sonos:RINCON_K" checked')
+        self.assertNotContains(r, 'value="media_player.kitchen"')
+        self.assertNotContains(r, "Not on homepage")
+
+    @patch.dict(os.environ, {"BDH_ANNOUNCEMENTS_SPEAKERS": "media_player.kitchen"})
+    def test_legacy_all_speakers_setting_still_counts(self):
+        b = buttons.add(buttons.clean("Dinner", "bell", "Dinner!", "all", []))
+        self.assertEqual([s.id for s in homepage.shortcuts()], [b["id"]])

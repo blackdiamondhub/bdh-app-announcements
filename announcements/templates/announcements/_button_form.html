@@ -13,7 +13,7 @@
     </div>
     <div class="hst-row" style="flex-wrap:wrap">
         <div class="lbl" style="flex-basis:100%"><b>What to say</b></div>
-        <textarea class="hst-in an-msg" name="message" maxlength="300" rows="2" placeholder="e.g. Dinner's ready! Come on up." required>{{ b.message|default:'' }}</textarea>
+        <textarea class="hst-in an-msg" name="message" maxlength="{{ max_message }}" rows="2" placeholder="e.g. Dinner's ready! Come on up." required>{{ b.message|default:'' }}</textarea>
     </div>
     <div class="hst-row multi an-where">
         <div class="lbl"><b>Play on</b></div>
