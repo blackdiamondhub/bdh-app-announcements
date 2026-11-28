@@ -2,12 +2,16 @@
 
 Buttons live in the app's state as a list of dicts:
 ``{"id", "title", "icon", "message", "speakers"}``, where ``speakers`` is
-``None`` for "All speakers" or a list of media_player entity ids.
+``None`` for "All speakers" or a list of speaker ids. Older buttons hold
+Home Assistant entity ids (``media_player.kitchen``); they are switched to the
+hub's native ids (``sonos:RINCON_...``) the first time they are loaded. Both
+forms play.
 """
 import logging
 import time
 import uuid
 
+from bdh_sdk.alerts import MAX_TTS_TEXT
 from bdh_sdk.plugins import as_list
 from bdh_sdk.settings import app_setting
 from bdh_sdk.storage import app_state
@@ -16,10 +20,9 @@ log = logging.getLogger(__name__)
 
 APP = "announcements"
 KEY = "buttons"
-VOICE = "AvaNeural"
 MAX_BUTTONS = 20
 MAX_TITLE = 40
-MAX_MESSAGE = 300
+MAX_MESSAGE = MAX_TTS_TEXT
 ICONS = ("utensils", "car", "bed", "bullhorn", "person-walking",
          "gift", "phone", "book", "dog", "bell")
 DEFAULT_ICON = "bullhorn"
@@ -27,11 +30,69 @@ KNOWN_TTL = 60  # seconds between speaker lookups for the homepage
 NOT_SET_UP = "isn't set up"  # in the hub's error when it has no Home Assistant
 
 _known = {"ids": None, "at": None}
+_converted = {"done": False, "at": None}
 
 
 def load():
     buttons = app_state(APP).get(KEY) or []
-    return [b for b in buttons if isinstance(b, dict) and b.get("id")]
+    buttons = [b for b in buttons if isinstance(b, dict) and b.get("id")]
+    if not _converted["done"]:
+        buttons = _convert_saved(buttons)
+    return buttons
+
+
+def native_map(ids):
+    """``{id: native id}`` for ``ids`` (unknown ones map to themselves).
+
+    Raises when the hub can't be asked."""
+    from bdh_sdk import speakers as sp
+
+    ids = list(dict.fromkeys(ids))
+    out = sp.canonical(ids)
+    if len(out) != len(ids):  # two of them were the same speaker
+        out = [sp.canonical([i])[0] for i in ids]
+    return dict(zip(ids, out))
+
+
+def native(ids):
+    """``ids`` as the hub's native ids, unchanged when the hub can't say."""
+    ids = list(ids)
+    try:
+        mapping = native_map(ids)
+    except Exception as exc:
+        log.warning("couldn't look up native speaker ids: %s", exc)
+        return list(dict.fromkeys(ids))
+    return list(dict.fromkeys(mapping.get(i, i) for i in ids))
+
+
+def _convert_saved(buttons):
+    """Switch saved Home Assistant speaker ids to native ids, once.
+
+    When the hub can't be asked the buttons are left as they are (they still
+    play) and it is tried again a minute later."""
+    now = time.monotonic()
+    if _converted["at"] is not None and now - _converted["at"] < KNOWN_TTL:
+        return buttons
+    _converted["at"] = now
+    ids = [s for b in buttons for s in (b.get("speakers") or [])]
+    if ids:
+        try:
+            mapping = native_map(ids)
+        except Exception as exc:
+            log.warning("couldn't convert saved speaker ids, keeping them: %s", exc)
+            return buttons
+        changed = 0
+        for b in buttons:
+            if b.get("speakers"):
+                new = list(dict.fromkeys(mapping.get(s, s) for s in b["speakers"]))
+                if new != b["speakers"]:
+                    b["speakers"] = new
+                    changed += 1
+        if changed:
+            save(buttons)
+            log.info("converted the speaker ids of %d button(s) to native ids", changed)
+    _converted["done"] = True
+    return buttons
 
 
 def save(buttons):
@@ -45,11 +106,13 @@ def find(button_id):
 def clean(post_title, post_icon, post_message, mode, picked):
     """Validated button fields from a form; raises ValueError."""
     title = " ".join(str(post_title or "").split())[:MAX_TITLE]
-    message = " ".join(str(post_message or "").split())[:MAX_MESSAGE]
+    message = " ".join(str(post_message or "").split())
     if not title:
         raise ValueError("A button needs a name.")
     if not message:
         raise ValueError("A button needs something to say.")
+    if len(message) > MAX_MESSAGE:
+        raise ValueError(f"Keep what to say to {MAX_MESSAGE} characters (it has {len(message)}).")
     icon = post_icon if post_icon in ICONS else DEFAULT_ICON
     speakers = None
     if mode == "pick":
@@ -110,10 +173,12 @@ def chime():
 
 def forget_speakers():
     _known.update(ids=None, at=None)
+    _converted.update(done=False, at=None)
 
 
 def known_speakers():
-    """Ids of the speakers Home Assistant has, or None when it has none to give.
+    """Ids of the speakers the hub has (both their Home Assistant and native
+    ids), or None when it has none to give.
 
     Looked up at most every ``KNOWN_TTL`` seconds. When Home Assistant is
     unreachable the last list is kept, so a blip doesn't hide the buttons;
@@ -125,7 +190,8 @@ def known_speakers():
     if _known["at"] is not None and now - _known["at"] < KNOWN_TTL:
         return _known["ids"]
     try:
-        ids = frozenset(sid for sid, _name in sp.list_speakers())
+        listed = [sid for sid, _name in sp.list_speakers()]
+        ids = frozenset(listed) | frozenset(native(listed))
     except Exception as exc:
         log.warning("couldn't list speakers: %s", exc)
         ids = None if NOT_SET_UP in str(exc) else _known["ids"]
@@ -138,7 +204,7 @@ def targets(button):
 
 
 def playable(button):
-    """Whether at least one of the button's speakers exists in Home Assistant."""
+    """Whether at least one of the button's speakers exists on the hub."""
     known = known_speakers()
     return bool(known) and any(s in known for s in targets(button))
 
@@ -150,7 +216,7 @@ def play(button):
     speakers = targets(button)
     if not speakers:
         raise sp.AnnounceError('No speakers set up. Pick them under Settings › Announcements.')
-    failed = sp.announce(button["message"], speakers, volume=volume(), chime=chime(), voice=VOICE)
+    failed = sp.announce(button["message"], speakers, volume=volume(), chime=chime(), voice=None)
     played = len(speakers) - len(failed)
     noun = "speaker" if played == 1 else "speakers"
     if failed:
