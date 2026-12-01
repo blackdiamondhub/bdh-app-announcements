@@ -158,7 +158,7 @@ class UnplayableShortcutTests(TestCase):
 class ButtonsPageTests(TestCase):
     def setUp(self):
         self.url = reverse("announcements_buttons")
-        self.admin = get_user_model().objects.create_user("owner", password="x", is_staff=True)
+        self.admin = get_user_model().objects.create_user("admin", password="x", is_staff=True)
 
     def test_admin_only(self, _ls):
         self.assertEqual(self.client.get(self.url).status_code, 404)
@@ -315,7 +315,7 @@ class NativeIdTests(TestCase):
         self.assertEqual(sent["speakers"], ["sonos:RINCON_D", "sonos:RINCON_K"])
         self.assertIsNone(sent["voice"])
 
-        admin = get_user_model().objects.create_user("owner", password="x", is_staff=True)
+        admin = get_user_model().objects.create_user("admin", password="x", is_staff=True)
         self.client.force_login(admin)
         r = self.client.get(reverse("announcements_buttons"))
         self.assertContains(r, 'value="sonos:RINCON_K" checked')
