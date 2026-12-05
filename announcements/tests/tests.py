@@ -3,7 +3,7 @@ import time
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 
 from announcements import buttons, homepage
@@ -326,3 +326,29 @@ class NativeIdTests(TestCase):
     def test_legacy_all_speakers_setting_still_counts(self):
         b = buttons.add(buttons.clean("Dinner", "bell", "Dinner!", "all", []))
         self.assertEqual([s.id for s in homepage.shortcuts()], [b["id"]])
+
+
+def _white_contrast(svg):
+    """White's contrast on the icon's top gradient stop (WCAG relative luminance)."""
+    import re
+    hexes = re.findall(r'stop-color="#([0-9A-Fa-f]{6})"', svg)
+
+    def chan(c):
+        c = c / 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (chan(int(hexes[0][i:i + 2], 16)) for i in (0, 2, 4))
+    return 1.05 / (0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05)
+
+
+class HubIconTests(SimpleTestCase):
+    """The catalog's Store and Settings rows show this app by hub/icon.svg (hub #482)."""
+
+    def test_icon_ships_in_the_package_and_follows_the_tile_rules(self):
+        from importlib.resources import files
+        svg = files("announcements").joinpath("static/announcements/hub/icon.svg").read_text(encoding="utf-8")
+        self.assertIn('viewBox="0 0 64 64"', svg)
+        self.assertIn('stroke="#fff"', svg)
+        self.assertIn('stroke-width="2.6"', svg)
+        self.assertNotIn("<script", svg.lower())
+        self.assertGreaterEqual(_white_contrast(svg), 2.0)
