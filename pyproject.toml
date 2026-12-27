@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-app-announcements"
-version = "2.1.0b6"
-description = "Black Diamond Hub app: one-tap spoken announcements on Sonos and Alexa speakers"
+version = "2.1.0b7"
+description = "Black Diamond Hub app: one-tap spoken announcements on Sonos, Alexa and wall-screen speakers"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

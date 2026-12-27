@@ -9,7 +9,11 @@ The app has no tile. Each button set up under **Settings › Announcements ›
 Buttons** becomes a homepage quick action. Tapping it plays the chosen chime,
 then speaks the button's message on its speakers through `bdh_sdk.speakers`.
 Sonos plays the chime and uses the set volume. Alexa uses its own announcement
-tone and volume.
+tone and volume. Wall screens (BDH Display 1.24 or later) play it through the
+screen's own speaker at its Pop-up chime volume; they stay quiet overnight, and
+the result says so ("Announced on 1 speaker; Great room (Wall screen) is quiet
+overnight"). Only speakers that played count as announced; failed and offline
+ones are the ones that "didn't respond".
 
 The app works through Home Assistant (the hub's `speakers` broker op). A button
 is left off the homepage while none of its speakers can be found, including on a
