@@ -15,6 +15,14 @@ ENV = {"BDH_ANNOUNCEMENTS_SPEAKERS": "media_player.kitchen,media_player.echo_up"
        "BDH_ANNOUNCEMENTS_VOLUME": "35", "BDH_ANNOUNCEMENTS_CHIME": "kalimba"}
 
 
+def _statuses(**override):
+    """A fake ``announce(..., detail=True)``: every speaker played unless ``override`` says otherwise."""
+    def fake(message, speakers, *args, **kwargs):
+        assert kwargs.get("detail") is True, "announcements must ask for detail=True"
+        return {s: override.get(s.replace(".", "_").replace(":", "_"), "played") for s in speakers}
+    return fake
+
+
 def _fields(title="Dinner", message="Dinner's ready!", **kw):
     return buttons.clean(title, kw.get("icon", "utensils"), message,
                          kw.get("mode", "all"), kw.get("picked", []))
@@ -72,14 +80,14 @@ class ShortcutTests(TestCase):
         self.assertLess(sc[0].order, sc[1].order)
         self.assertIn("guest", sc[0].modes)
 
-    @patch("bdh_sdk.speakers.announce", return_value=[])
+    @patch("bdh_sdk.speakers.announce", side_effect=_statuses())
     def test_run_plays_on_all_speakers(self, announce):
         a = buttons.add(_fields())
         self.assertEqual(homepage.run_shortcut(a["id"]), "Announced on 2 speakers")
         announce.assert_called_once_with("Dinner's ready!", ["media_player.kitchen", "media_player.echo_up"],
-                                         volume=35, chime="kalimba", voice=None)
+                                         volume=35, chime="kalimba", voice=None, detail=True)
 
-    @patch("bdh_sdk.speakers.announce", return_value=["media_player.echo_up"])
+    @patch("bdh_sdk.speakers.announce", side_effect=_statuses(media_player_echo_up="failed"))
     def test_run_reports_failures_and_uses_own_speakers(self, announce):
         a = buttons.add(_fields(mode="pick", picked=["media_player.kitchen", "media_player.echo_up"]))
         self.assertEqual(homepage.run_shortcut(a["id"]), "Announced on 1 speaker, 1 didn't respond")
@@ -92,7 +100,7 @@ class ShortcutTests(TestCase):
                 homepage.run_shortcut(a["id"])
         announce.assert_not_called()
 
-    @patch("bdh_sdk.speakers.announce", return_value=[])
+    @patch("bdh_sdk.speakers.announce", side_effect=_statuses())
     def test_no_chime(self, announce):
         a = buttons.add(_fields())
         with patch.dict(os.environ, {"BDH_ANNOUNCEMENTS_CHIME": "none"}):
@@ -198,7 +206,7 @@ class ButtonsPageTests(TestCase):
         self.assertContains(r, 'value="Dinner"')
         self.assertEqual(buttons.load(), [])
 
-    @patch("bdh_sdk.speakers.announce", return_value=[])
+    @patch("bdh_sdk.speakers.announce", side_effect=_statuses())
     def test_test_button_plays_the_form(self, announce, _ls):
         self.client.force_login(self.admin)
         b = buttons.add(_fields())
@@ -352,3 +360,55 @@ class HubIconTests(SimpleTestCase):
         self.assertIn('stroke-width="2.6"', svg)
         self.assertNotIn("<script", svg.lower())
         self.assertGreaterEqual(_white_contrast(svg), 2.0)
+
+
+SCREEN = "display:4f13207b996a6cd4"
+HALL = "display:fd5e204526b00b0d"
+LISTED = [("media_player.kitchen", "Kitchen (Sonos)"), (SCREEN, "Great room (Wall screen)"),
+          (HALL, "Hall (Wall screen) - offline")]
+
+
+@patch("bdh_sdk.speakers.list_speakers", new=lambda: LISTED)
+class SummaryTests(SimpleTestCase):
+    """Only ``played`` counts as announced; skips are said apart from failures (#597)."""
+
+    def test_everything_played(self):
+        self.assertEqual(buttons.summary({"media_player.kitchen": "played", SCREEN: "played"}),
+                         "Announced on 2 speakers")
+
+    def test_a_screen_quiet_overnight_is_a_skip_not_a_failure(self):
+        self.assertEqual(buttons.summary({"media_player.kitchen": "played", SCREEN: "quiet"}),
+                         "Announced on 1 speaker; Great room (Wall screen) is quiet overnight")
+
+    def test_unsupported_is_skipped_by_label(self):
+        # e.g. app_speaks_alerts, volume 0 or switched off: the app only sees "unsupported".
+        self.assertEqual(buttons.summary({"media_player.kitchen": "played", SCREEN: "unsupported"}),
+                         "Announced on 1 speaker; Great room (Wall screen) skipped")
+
+    def test_failed_and_offline_are_the_ones_that_didnt_respond(self):
+        got = buttons.summary({"media_player.kitchen": "played", SCREEN: "failed", HALL: "offline"})
+        self.assertEqual(got, "Announced on 1 speaker, 2 didn't respond")
+
+    def test_mixed_failures_and_skips(self):
+        got = buttons.summary({"media_player.kitchen": "failed", SCREEN: "quiet", HALL: "quiet"})
+        self.assertEqual(got, "Not announced, 1 didn't respond; Great room (Wall screen) and Hall (Wall screen) "
+                              "are quiet overnight")
+
+    def test_everything_skipped_says_so_without_raising(self):
+        self.assertEqual(buttons.summary({SCREEN: "quiet"}),
+                         "Not announced; Great room (Wall screen) is quiet overnight")
+
+    def test_everything_failed_raises_as_before(self):
+        # An old hub answers detail=True with {id: "failed"} for a screen it doesn't know.
+        for result in ({SCREEN: "failed"}, {"media_player.kitchen": "failed", HALL: "offline"}):
+            with self.subTest(result=result), self.assertRaises(AnnounceError):
+                buttons.summary(result)
+
+    def test_unknown_statuses_count_as_not_responding(self):
+        self.assertEqual(buttons.summary({"media_player.kitchen": "played", SCREEN: "something_new"}),
+                         "Announced on 1 speaker, 1 didn't respond")
+
+    def test_labels_never_carry_offline_and_survive_a_listing_failure(self):
+        self.assertNotIn(" - offline", buttons.summary({"media_player.kitchen": "played", HALL: "quiet"}))
+        with patch("bdh_sdk.speakers.list_speakers", side_effect=RuntimeError("down")):
+            self.assertEqual(buttons.summary({SCREEN: "unsupported"}), "Not announced; A speaker skipped")

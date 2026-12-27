@@ -216,9 +216,53 @@ def play(button):
     speakers = targets(button)
     if not speakers:
         raise sp.AnnounceError('No speakers set up. Pick them under Settings › Announcements.')
-    failed = sp.announce(button["message"], speakers, volume=volume(), chime=chime(), voice=None)
-    played = len(speakers) - len(failed)
-    noun = "speaker" if played == 1 else "speakers"
-    if failed:
-        return f"Announced on {played} {noun}, {len(failed)} didn't respond"
-    return f"Announced on {played} {noun}"
+    result = sp.announce(button["message"], speakers, volume=volume(), chime=chime(), voice=None, detail=True)
+    return summary(result)
+
+
+# Statuses that mean the hub chose not to play there (a wall screen overnight, or one this app
+# may not use), as opposed to a speaker that failed or is offline.
+SKIPPED = {"quiet": "{names} {verb} quiet overnight", "unsupported": "{names} skipped"}
+
+
+def _labels():
+    """``{id: label}`` from the hub, without the picker's " - offline"; {} when it can't say."""
+    from bdh_sdk import speakers as sp
+
+    try:
+        return {sid: name.removesuffix(" - offline") for sid, name in sp.list_speakers()}
+    except Exception as exc:  # noqa: BLE001 - the labels only word the result
+        log.warning("couldn't list speakers: %s", exc)
+        return {}
+
+
+def _names(ids, labels):
+    names = [labels.get(s) or "a speaker" for s in ids]
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def summary(result):
+    """The short result of ``announce(detail=True)``: only ``played`` counts as announced, skips
+    are said apart from failures, and "didn't respond" is kept for failed and offline speakers."""
+    from bdh_sdk import speakers as sp
+
+    played = [s for s, status in result.items() if status == "played"]
+    missed = [s for s, status in result.items() if status != "played" and status not in SKIPPED]
+    skipped = {status: [s for s, st in result.items() if st == status] for status in SKIPPED}
+    if not played and missed and not any(skipped.values()):
+        raise sp.AnnounceError("announcement failed on every speaker")
+    labels = _labels() if any(skipped.values()) else {}
+    skips = [SKIPPED[status].format(names=_names(ids, labels), verb="is" if len(ids) == 1 else "are")
+             for status, ids in skipped.items() if ids]
+    if played:
+        noun = "speaker" if len(played) == 1 else "speakers"
+        text = f"Announced on {len(played)} {noun}"
+    else:
+        text = "Not announced"
+    if missed:
+        text += f", {len(missed)} didn't respond"
+    if skips:
+        text += "; " + "; ".join(s[0].upper() + s[1:] for s in skips)
+    return text
